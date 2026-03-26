@@ -1,0 +1,31 @@
+{
+  "name": "wechat-ilink-channel",
+  "version": "0.1.0",
+  "description": "WeChat iLink External Channel Plugin for NullClaw",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "wechat-ilink-channel": "./dist/index.mjs"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist",
+    "postinstall": "cd node_modules/wechat-ilink-client && bunx tsdown"
+  },
+  "dependencies": {
+    "wechat-ilink-client": "git+https://github.com/photon-hq/wechat-ilink-client.git#b3e5944",
+  },
+  "optionalDependencies": {
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsdown": "^0.21.4",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
