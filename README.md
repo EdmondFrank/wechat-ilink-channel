@@ -4,13 +4,16 @@ A NullClaw external channel plugin that bridges WeChat personal
 accounts via the WeChat iLink protocol. Runs as a Node.js child process
 communicating over line-delimited JSON-RPC on stdio.
 
+**Version:** 0.2.0 (Async Authentication)
+
 **Key characteristics:**
 
-- **QR code login** — first-run authentication requires scanning a QR code with the WeChat mobile app
+- **Async QR code login** — `start` returns immediately, authentication happens in background
 - **Session resume** — credentials are persisted locally and reused on restart
 - **Long-poll message loop** — inbound messages arrive via the iLink `getUpdates` long-poll API
 - **Typing indicators** — advertises `capabilities.typing=true`
 - **DM-only routing** — each sender's user ID is used as both `sender_id` and `chat_id`
+- **Fine-grained health reporting** — `healthy`, `connected`, and `logged_in` reflect different states
 
 ---
 
@@ -42,7 +45,7 @@ Add the following to your `~/.nullclaw/config.json` under `channels.external.acc
           "transport": {
             "command": "node",
             "args": ["/absolute/path/to/wechat-ilink-channel/dist/index.mjs"],
-            "timeout_ms": 30000
+            "timeout_ms": 10000
           },
           "config": {
             "allow_from": ["*"]
@@ -66,7 +69,7 @@ Add the following to your `~/.nullclaw/config.json` under `channels.external.acc
           "transport": {
             "command": "node",
             "args": ["/absolute/path/to/wechat-ilink-channel/dist/index.mjs"],
-            "timeout_ms": 30000
+            "timeout_ms": 10000
           },
           "config": {
             "timeout_ms": 480000,
@@ -82,30 +85,31 @@ Add the following to your `~/.nullclaw/config.json` under `channels.external.acc
   }
 }
 ```
+
 ### Config Field Reference
 
 #### Transport Fields (NullClaw host)
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `runtime_name` | Yes | Runtime channel name for routing, bindings, and CLI. Must be unique across all channels. |
-| `transport.command` | Yes | Executable path. Use `node` when the built artifact is an `.mjs` file. |
-| `transport.args` | No | Argument vector. Pass the absolute path to `dist/index.mjs`. |
-| `transport.timeout_ms` | No | Host RPC timeout upper bound (ms). Default: `10000`. Recommended: `30000` for QR login flows. |
-| `transport.env` | No | Environment variables forwarded only to the plugin process. |
+| Field                  | Required | Description                                                                                                                    |
+|------------------------|----------|--------------------------------------------------------------------------------------------------------------------------------|
+| `runtime_name`         | Yes      | Runtime channel name for routing, bindings, and CLI. Must be unique across all channels.                                       |
+| `transport.command`    | Yes      | Executable path. Use `node` when the built artifact is an `.mjs` file.                                                         |
+| `transport.args`       | No       | Argument vector. Pass the absolute path to `dist/index.mjs`.                                                                   |
+| `transport.timeout_ms` | No       | Host RPC timeout upper bound (ms). Default: `10000`. **Note:** Since v0.2.0, this no longer needs to be extended for QR login. |
+| `transport.env`        | No       | Environment variables forwarded only to the plugin process.                                                                    |
 
 #### Plugin Config Fields (`config` object)
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `timeout_ms` | number | `480000` | QR code login timeout in milliseconds (8 minutes). |
-| `bot_type` | string | `"3"` | WeChat iLink bot type parameter. |
-| `max_refreshes` | number | `3` | Maximum QR code refresh attempts on expiry before giving up. |
-| `base_url` | string | `"https://ilinkai.weixin.qq.com"` | WeChat iLink API base URL. Override only for custom endpoints. |
-| `cdn_base_url` | string | `"https://novac2c.cdn.weixin.qq.com/c2c"` | CDN base URL for media operations. |
-| `token` | string | _(empty)_ | Pre-saved bearer token for session resume. Normally auto-managed via credential files. |
-| `account_id` | string | _(empty)_ | Pre-saved account ID for session resume. Normally auto-managed via credential files. |
-| `allow_from` | string[] | _(empty)_ | Sender allowlist. `["*"]` allows all senders. Empty or absent means allow all. |
+| Field           | Type     | Default                                   | Description                                                                            |
+|-----------------|----------|-------------------------------------------|----------------------------------------------------------------------------------------|
+| `timeout_ms`    | number   | `480000`                                  | QR code login timeout in milliseconds (8 minutes).                                     |
+| `bot_type`      | string   | `"3"`                                     | WeChat iLink bot type parameter.                                                       |
+| `max_refreshes` | number   | `3`                                       | Maximum QR code refresh attempts on expiry before giving up.                           |
+| `base_url`      | string   | `"https://ilinkai.weixin.qq.com"`         | WeChat iLink API base URL. Override only for custom endpoints.                         |
+| `cdn_base_url`  | string   | `"https://novac2c.cdn.weixin.qq.com/c2c"` | CDN base URL for media operations.                                                     |
+| `token`         | string   | _(empty)_                                 | Pre-saved bearer token for session resume. Normally auto-managed via credential files. |
+| `account_id`    | string   | _(empty)_                                 | Pre-saved account ID for session resume. Normally auto-managed via credential files.   |
+| `allow_from`    | string[] | _(empty)_                                 | Sender allowlist. `["*"]` allows all senders. Empty or absent means allow all.         |
 
 ---
 
@@ -129,10 +133,83 @@ The plugin advertises the following manifest to the NullClaw host:
 }
 ```
 
-- **Health probes** are supported — the host can monitor whether the WeChat session is alive.
+- **Health probes** are supported — the host can monitor authentication and connection state.
 - **Typing indicators** are supported — `start_typing` / `stop_typing` RPCs are forwarded to the WeChat iLink API.
 - **Streaming** is not supported — the host sends only `stage: "final"` messages.
 - **Rich messages, edits, deletes, reactions, and read receipts** are not supported.
+
+---
+
+## Async Authentication Flow (v0.2.0+)
+
+Starting from v0.2.0, the plugin uses an **asynchronous authentication flow**:
+
+1. **`start` returns immediately** — The plugin initializes and starts authentication in the background.
+2. **Authentication state is reported via `health`** — Query `health` to check current authentication status.
+3. **Auth progress notifications** — The plugin sends `auth_status` notifications for key milestones.
+4. **No host timeout extension needed** — QR code display and login flow are handled by the plugin, not the host.
+
+### Authentication States
+
+| State             | Meaning                                    | `healthy` | `connected` | `logged_in` |
+|-------------------|--------------------------------------------|-----------|-------------|-------------|
+| `initializing`    | Plugin is initializing                     | `true`    | `false`     | `false`     |
+| `awaiting_qr`     | Waiting for QR code scan                   | `true`    | `false`     | `false`     |
+| `qr_scanned`      | QR scanned, waiting for phone confirmation | `true`    | `false`     | `false`     |
+| `connecting`      | Connecting to WeChat servers               | `true`    | `false`     | `false`     |
+| `logged_in`       | Fully authenticated and receiving messages | `true`    | `true`      | `true`      |
+| `session_expired` | Session expired, re-authentication needed  | `true`    | `false`     | `false`     |
+| `error`           | Runtime error occurred                     | `false`   | varies      | varies      |
+
+### Health Query Examples
+
+**During QR login:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "healthy": true,
+    "connected": false,
+    "logged_in": false,
+    "state": "awaiting_qr",
+    "auth_info": {
+      "stage": "awaiting_qr",
+      "qr_path": "~/.nullclaw/wechat-ilink/default/qrcode.txt",
+      "message": "Waiting for QR code scan"
+    }
+  }
+}
+```
+
+**After successful login:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "healthy": true,
+    "connected": true,
+    "logged_in": true,
+    "state": "logged_in"
+  }
+}
+```
+
+**On error:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "healthy": false,
+    "connected": false,
+    "logged_in": false,
+    "state": "error",
+    "error": "Login failed: QR code expired after max retries"
+  }
+}
+```
 
 ---
 
@@ -142,9 +219,11 @@ On first start, the plugin has no saved credentials and initiates a QR code logi
 
 1. The plugin requests a QR code URL from the WeChat iLink API.
 2. The QR code URL is logged to **stderr** and saved to `~/.nullclaw/wechat-ilink/<account_id>/qrcode.txt`.
-3. Scan the QR code with the WeChat mobile app.
-4. Confirm login on your phone when prompted.
-5. On success, credentials are saved to `~/.nullclaw/wechat-ilink/<account_id>/credentials.json` (mode `0600`).
+3. The plugin enters `awaiting_qr` state and sends an `auth_status` notification.
+4. Scan the QR code with the WeChat mobile app.
+5. Confirm login on your phone when prompted.
+6. On success, credentials are saved to `~/.nullclaw/wechat-ilink/<account_id>/credentials.json` (mode `0600`).
+7. The plugin transitions to `logged_in` state and begins receiving messages.
 
 The login flow has a configurable timeout (`config.timeout_ms`, default 8 minutes) and will refresh
 the QR code up to `config.max_refreshes` times if it expires before being scanned.
@@ -167,6 +246,12 @@ Or read the saved file directly:
 
 ```bash
 cat ~/.nullclaw/wechat-ilink/default/qrcode.txt
+```
+
+Or check the health status:
+
+```bash
+nullclaw channel status
 ```
 
 ---
@@ -195,16 +280,96 @@ On startup, credentials are checked in this order:
 2. **Plugin config** — `config.token` + `config.account_id` if both are set
 3. **Fresh login** — QR code flow if neither source has valid credentials
 
+When resuming from saved credentials, the plugin transitions through:
+- `initializing` → `connecting` → `logged_in`
+
 ### Session Expiry
 
-WeChat iLink sessions expire after extended inactivity. When the server returns `errcode -14`, the plugin
-emits a `sessionExpired` event, logs a warning to stderr, and stops the message loop.
+WeChat iLink sessions expire after extended inactivity. When the server returns `errcode -14`, the plugin:
+1. Emits a `sessionExpired` event
+2. Transitions to `session_expired` state
+3. Sends an `auth_status` notification
+4. Stops the message loop
 
 To recover:
 
 ```bash
 rm ~/.nullclaw/wechat-ilink/default/credentials.json
-nullclaw channel start wechat_ilink
+nullclaw channel restart wechat_ilink
+```
+
+Or simply restart the channel — the plugin will automatically start a new QR login flow.
+
+---
+
+## Auth Status Notifications
+
+The plugin sends `auth_status` notifications at key authentication milestones:
+
+```json
+// QR code generated
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "awaiting_qr",
+    "qr_url": "https://...",
+    "qr_path": "~/.nullclaw/wechat-ilink/default/qrcode.txt",
+    "message": "Please scan QR code with WeChat"
+  }
+}
+
+// QR code scanned
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "qr_scanned",
+    "message": "QR code scanned, confirm on your phone..."
+  }
+}
+
+// Login confirmed
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "confirmed",
+    "message": "Login confirmed!"
+  }
+}
+
+// Login complete
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "logged_in",
+    "account_id": "wxid_...",
+    "message": "Successfully logged in"
+  }
+}
+
+// Session expired
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "session_expired",
+    "message": "Session expired, re-authentication required"
+  }
+}
+
+// Error
+{
+  "jsonrpc": "2.0",
+  "method": "auth_status",
+  "params": {
+    "stage": "error",
+    "error": "Login failed: ...",
+    "timestamp": 1234567890
+  }
+}
 ```
 
 ---
@@ -245,12 +410,15 @@ The plugin emits `inbound_message` notifications with the following structure:
 ## Health Semantics
 
 ```json
-{"jsonrpc":"2.0","id":4,"result":{"healthy":true,"connected":true,"logged_in":true}}
+{"jsonrpc":"2.0","id":4,"result":{"healthy":true,"connected":true,"logged_in":true,"state":"logged_in"}}
 ```
 
-- **`healthy`** is `true` only when the plugin is running AND the WeChat client is initialized.
-- **`connected`** and **`logged_in`** mirror the `healthy` flag.
-- If the long-poll loop crashes or the session expires, health transitions to `false`.
+- **`healthy`** — `true` when the plugin runtime is functioning normally (no errors). `false` indicates a runtime error that may require intervention.
+- **`connected`** — `true` when connected to WeChat servers and able to send/receive messages.
+- **`logged_in`** — `true` when fully authenticated with valid credentials.
+- **`state`** — Current authentication state (see [Authentication States](#authentication-states)).
+
+**Important:** `healthy: false` is reserved for actual runtime errors, not for "still waiting for QR scan". Use `connected` and `logged_in` to track authentication progress.
 
 ---
 
@@ -261,6 +429,8 @@ It automatically resolves the `context_token` required by the iLink protocol:
 
 1. Cached from the most recent inbound message from that user.
 2. If no cached token exists, fetched on-demand via `getConfig`.
+
+**Note:** `send` requires `logged_in: true`. If called before authentication completes, it returns an error.
 
 Outbound `send` returns a generated `message_id` (format: `msg-<timestamp>-<counter>`) for host tracking.
 
@@ -273,6 +443,8 @@ When the host calls `start_typing` or `stop_typing`, the plugin:
 1. Looks up the cached `context_token` for the recipient.
 2. Fetches a `typingTicket` from the iLink API.
 3. Sends the typing status (`"typing"` or `"cancel"`) to the recipient.
+
+**Note:** Requires `logged_in: true`.
 
 If the typing ticket cannot be obtained, the plugin still returns `{"accepted": true}` without error.
 
@@ -310,11 +482,14 @@ Route WeChat iLink sessions to specific named agents using NullClaw's `bindings`
 # Start the WeChat iLink channel
 nullclaw channel start wechat_ilink
 
-# Start all external channels
-nullclaw channel start external
-
-# Check channel health
+# Check channel status (shows auth state)
 nullclaw channel status
+
+# Restart the channel (triggers re-authentication if needed)
+nullclaw channel restart wechat_ilink
+
+# Stop the channel
+nullclaw channel stop wechat_ilink
 ```
 
 ---
@@ -332,10 +507,18 @@ nullclaw channel status
 3. Confirm `runtime_name` does not collide with any built-in or other external channel name.
 4. Confirm `transport.command` and `transport.args` point to valid paths.
 5. Run `nullclaw doctor` to validate config structure.
-6. Start the channel and watch stderr for the QR code prompt (first run) or
-   `"Resumed WeChat session"` (subsequent runs).
+6. Start the channel:
+   ```bash
+   nullclaw channel start wechat_ilink
+   ```
+7. Check status to see authentication progress:
+   ```bash
+   nullclaw channel status
+   ```
+8. If `state` is `awaiting_qr`, scan the QR code from stderr or from the file at `~/.nullclaw/wechat-ilink/default/qrcode.txt`.
 
 ---
+
 ## Troubleshooting
 
 ### Channel fails to start
@@ -347,26 +530,40 @@ nullclaw channel status
 
 ### QR code never appears
 
-- **Timeout too short**: Increase `transport.timeout_ms` to at least `30000` so the host does not kill the plugin before the QR code is generated.
+- **Check status**: Run `nullclaw channel status` to see current auth state.
 - **Network issue**: The plugin must reach `https://ilinkai.weixin.qq.com`. Check DNS and firewall rules.
 - **stderr not visible**: When running as a daemon, stderr may be redirected. Check `~/.nullclaw/wechat-ilink/<account_id>/qrcode.txt` instead.
 
 ### Messages never arrive
 
+- **Not logged in**: Check `nullclaw channel status` — `logged_in` should be `true`.
 - **`allow_from` mismatch**: If `allow_from` is set to specific IDs, verify the sender's WeChat user ID is in the list. A miss logs `"Message from <id> rejected (not in allowlist)"` to stderr.
 - **Only USER messages are processed**: The plugin filters on `message_type === MessageType.USER`. System messages and notifications are silently dropped.
-- **Session expired**: Check stderr for `"WeChat session expired!"`. Delete `credentials.json` and restart.
-- **Long-poll loop crashed**: Check stderr for `"WeChat client start error"`. Health probes will report unhealthy.
+- **Session expired**: Check status for `state: "session_expired"`. Delete `credentials.json` and restart.
 
 ### Outbound send fails
 
+- **Not logged in**: Check that `logged_in` is `true` in health status.
 - **No context token**: The plugin needs a `context_token` to send messages, cached from inbound messages. If the bot has never received a message from the target user, it attempts to fetch one via `getConfig`. If that also fails, the send may error.
-- **Session expired**: Check for `errcode -14`.
+- **Session expired**: Check for `state: "session_expired"`.
 
 ### Health shows healthy but messages are not flowing
 
-- Health only checks `isRunning && client !== null` — it does not verify the long-poll loop is actively receiving.
+- Health only checks `healthy` flag — it does not verify the long-poll loop is actively receiving.
+- Check that `connected` and `logged_in` are both `true`.
 - Restart the channel to force a fresh connection.
+
+---
+
+## Migration from v0.1.x to v0.2.0
+
+If upgrading from v0.1.x:
+
+1. **Update your config** — You can reduce `transport.timeout_ms` from `30000` back to the default `10000` since `start` no longer blocks for QR login.
+
+2. **Update your monitoring** — Instead of waiting for `start` to complete, poll `health` to track authentication progress.
+
+3. **Handle auth notifications** — Consider subscribing to `auth_status` notifications for real-time auth progress updates.
 
 ---
 
@@ -389,12 +586,18 @@ nullclaw doctor
 # 2. Check overall status
 nullclaw status
 
-# 3. Start the channel (watch stderr for QR code on first run)
+# 3. Start the channel
 nullclaw channel start wechat_ilink
 
-# 4. Verify channel health
+# 4. Check authentication status
 nullclaw channel status
 
-# 5. Send a test message from WeChat to the logged-in account
+# 5. If awaiting_qr, scan the QR code
+#    (check stderr or ~/.nullclaw/wechat-ilink/default/qrcode.txt)
+
+# 6. Wait for logged_in: true
+nullclaw channel status
+
+# 7. Send a test message from WeChat to the logged-in account
 #    and confirm it appears in NullClaw logs
 ```

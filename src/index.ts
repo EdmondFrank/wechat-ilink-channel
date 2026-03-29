@@ -7,6 +7,9 @@
  * WeChat iLink protocol (QR code login).
  *
  * Protocol: External Channel Protocol v2 (line-delimited JSON-RPC over stdio)
+ *
+ * Changelog:
+ * - v0.2.0: Async authentication flow - start returns immediately, health reports auth state
  */
 
 import { WeChatClient, normalizeAccountId, MessageType, MessageItemType, type WeixinMessage, type MessageItem, type LoginResult } from "wechat-ilink-client";
@@ -73,13 +76,43 @@ interface InboundMessage {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Plugin State Management
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum PluginState {
+  INITIALIZING = "initializing",    // 初始化中
+  AWAITING_QR = "awaiting_qr",      // 等待 QR 扫码
+  QR_SCANNED = "qr_scanned",        // 已扫码，等待确认
+  CONNECTING = "connecting",        // 连接中
+  CONNECTED = "connected",          // 已连接
+  LOGGED_IN = "logged_in",          // 已登录
+  SESSION_EXPIRED = "session_expired", // 会话过期
+  ERROR = "error",                  // 错误状态
+}
+
+interface ConnectionState {
+  initialized: boolean;   // 插件是否已完成初始化
+  connected: boolean;     // 是否已连接到微信服务器
+  loggedIn: boolean;      // 是否已完成登录认证
+  healthy: boolean;       // 运行时是否健康（无异常）
+  error: string | null;   // 错误信息
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // State
 // ═══════════════════════════════════════════════════════════════════════════
 
 let client: WeChatClient | null = null;
 let runtimeConfig: RuntimeConfig | null = null;
 let pluginConfig: PluginConfig = {};
-let isRunning = false;
+let pluginState: PluginState = PluginState.INITIALIZING;
+let connectionState: ConnectionState = {
+  initialized: false,
+  connected: false,
+  loggedIn: false,
+  healthy: true,
+  error: null,
+};
 let messageIdCounter = 0;
 
 // Map to track context tokens per user
@@ -179,6 +212,27 @@ function sendNotification(method: string, params: unknown): void {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Error Handling Helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+function setErrorState(error: Error | string): void {
+  pluginState = PluginState.ERROR;
+  connectionState.healthy = false;
+  connectionState.error = error instanceof Error ? error.message : error;
+  
+  sendNotification("auth_status", {
+    stage: "error",
+    error: connectionState.error,
+    timestamp: Date.now(),
+  });
+}
+
+function clearErrorState(): void {
+  connectionState.healthy = true;
+  connectionState.error = null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Message Helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -189,7 +243,7 @@ function generateMessageId(): string {
 
 function extractTextFromMessage(msg: WeixinMessage): string {
   if (!msg.item_list || msg.item_list.length === 0) return "";
-  
+
   for (const item of msg.item_list) {
     if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
       return String(item.text_item.text);
@@ -228,52 +282,15 @@ function isAllowedSender(senderId: string): boolean {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Client Lifecycle
+// Authentication Flow
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function doLogin(): Promise<LoginResult> {
-  const tempClient = new WeChatClient({
-    baseUrl: pluginConfig.base_url,
-  });
-
-  return tempClient.login({
-    timeoutMs: pluginConfig.timeout_ms ?? 480_000,
-    botType: pluginConfig.bot_type ?? "3",
-    maxRefreshes: pluginConfig.max_refreshes ?? 3,
-    onQRCode(url: string) {
-      saveQRCode(url);
-      // Also log to stderr for visibility
-      console.error("\n╔════════════════════════════════════════════════════════════╗");
-      console.error("║          WeChat QR Code Login Required                     ║");
-      console.error("╠════════════════════════════════════════════════════════════╣");
-      console.error("║ Scan the QR code with WeChat to login                      ║");
-      console.error("╚════════════════════════════════════════════════════════════╝");
-      console.error(`\nQR Code URL: ${url}\n`);
-      console.error(`(QR code also saved to: ${qrCodePath()})\n`);
-    },
-    onStatus(status) {
-      switch (status) {
-        case "scaned":
-          console.error("QR code scanned! Confirm on your phone...");
-          break;
-        case "expired":
-          console.error("QR code expired, refreshing...");
-          break;
-        case "confirmed":
-          console.error("Login confirmed!");
-          break;
-      }
-    },
-  });
-}
-
-async function startClient(): Promise<void> {
-  if (isRunning) return;
-
+async function startAuthenticationFlow(): Promise<void> {
+  console.error("Starting authentication flow...");
+  
   // Try to resume from saved credentials
   let creds = loadCredentials();
   
-  // If no saved credentials but plugin config has them, use those
   if (!creds && pluginConfig.token && pluginConfig.account_id) {
     creds = {
       accountId: pluginConfig.account_id,
@@ -283,30 +300,117 @@ async function startClient(): Promise<void> {
 
   if (creds) {
     // Resume session
+    pluginState = PluginState.CONNECTING;
+    await resumeSession(creds);
+  } else {
+    // New login required
+    pluginState = PluginState.AWAITING_QR;
+    await performNewLogin();
+  }
+}
+
+async function resumeSession(creds: SavedCredentials): Promise<void> {
+  console.error(`Attempting to resume session for account: ${creds.accountId}`);
+
+  try {
     client = new WeChatClient({
       accountId: creds.accountId,
       token: creds.token,
       baseUrl: creds.baseUrl ?? pluginConfig.base_url,
     });
+
+    // Note: We assume the session is valid if we can create the client
+    // The actual validation happens when we try to receive messages
+    pluginState = PluginState.LOGGED_IN;
+    connectionState.connected = true;
+    connectionState.loggedIn = true;
+    clearErrorState();
+
     console.error(`Resumed WeChat session for account: ${creds.accountId}`);
-  } else {
-    // New login required
-    console.error("No saved WeChat session. Starting QR code login...");
-    const result = await doLogin();
-    
+
+    sendNotification("auth_status", {
+      stage: "logged_in",
+      account_id: creds.accountId,
+      resumed: true,
+      message: "Session resumed successfully"
+    });
+
+    startMessageLoop();
+
+  } catch (err) {
+    // Resume failed, need new login
+    console.error("Session resume failed, starting new login:", err);
+    pluginState = PluginState.AWAITING_QR;
+    await performNewLogin();
+  }
+}
+
+async function performNewLogin(): Promise<void> {
+  const tempClient = new WeChatClient({
+    baseUrl: pluginConfig.base_url,
+  });
+
+  try {
+    const result = await tempClient.login({
+      timeoutMs: pluginConfig.timeout_ms ?? 480_000,
+      botType: pluginConfig.bot_type ?? "3",
+      maxRefreshes: pluginConfig.max_refreshes ?? 3,
+
+      onQRCode(url: string) {
+        saveQRCode(url);
+        pluginState = PluginState.AWAITING_QR;
+
+        // Send notification to host
+        sendNotification("auth_status", {
+          stage: "awaiting_qr",
+          qr_url: url,
+          qr_path: qrCodePath(),
+          message: "Please scan QR code with WeChat"
+        });
+
+        console.error("\n╔════════════════════════════════════════════════════════════╗");
+        console.error("║          WeChat QR Code Login Required                     ║");
+        console.error("╠════════════════════════════════════════════════════════════╣");
+        console.error("║ Scan the QR code with WeChat to login                      ║");
+        console.error("╚════════════════════════════════════════════════════════════╝");
+        console.error(`\nQR Code URL: ${url}\n`);
+        console.error(`(QR code also saved to: ${qrCodePath()})\n`);
+      },
+
+      onStatus(status: string) {
+        switch (status) {
+          case "scaned":
+            pluginState = PluginState.QR_SCANNED;
+            sendNotification("auth_status", {
+              stage: "qr_scanned",
+              message: "QR code scanned, confirm on your phone..."
+            });
+            console.error("QR code scanned! Confirm on your phone...");
+            break;
+          case "expired":
+            sendNotification("auth_status", {
+              stage: "qr_expired",
+              message: "QR code expired, generating new one..."
+            });
+            console.error("QR code expired, refreshing...");
+            break;
+          case "confirmed":
+            sendNotification("auth_status", {
+              stage: "confirmed",
+              message: "Login confirmed!"
+            });
+            console.error("Login confirmed!");
+            break;
+        }
+      },
+    });
+
     if (!result.connected || !result.botToken || !result.accountId) {
       throw new Error(`Login failed: ${result.message ?? "Unknown error"}`);
     }
 
-    const normalizedId = normalizeAccountId(result.accountId);
-    
-    client = new WeChatClient({
-      accountId: normalizedId,
-      token: result.botToken,
-      baseUrl: result.baseUrl ?? pluginConfig.base_url,
-    });
-
     // Save credentials for future resume
+    const normalizedId = normalizeAccountId(result.accountId);
     saveCredentials({
       accountId: normalizedId,
       token: result.botToken,
@@ -314,13 +418,49 @@ async function startClient(): Promise<void> {
       userId: result.userId,
     });
 
+    // Create the actual client
+    client = new WeChatClient({
+      accountId: normalizedId,
+      token: result.botToken,
+      baseUrl: result.baseUrl ?? pluginConfig.base_url,
+    });
+
+    pluginState = PluginState.LOGGED_IN;
+    connectionState.connected = true;
+    connectionState.loggedIn = true;
+    clearErrorState();
+
+    sendNotification("auth_status", {
+      stage: "logged_in",
+      account_id: normalizedId,
+      message: "Successfully logged in"
+    });
+
     console.error(`Logged in as ${normalizedId}`);
+
+    startMessageLoop();
+
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    setErrorState(message);
+    throw err;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Client Lifecycle
+// ═══════════════════════════════════════════════════════════════════════════
+
+function startMessageLoop(): void {
+  if (!client) {
+    console.error("Cannot start message loop: client is null");
+    return;
   }
 
   // Set up message handler
   client.on("message", async (msg: WeixinMessage) => {
     if (!client) return;
-    
+
     // Only handle user messages
     if (msg.message_type !== MessageType.USER) return;
 
@@ -369,23 +509,34 @@ async function startClient(): Promise<void> {
 
   client.on("error", (err: Error) => {
     console.error(`WeChat client error: ${err.message}`);
+    // Don't set error state for transient errors
+    // Only set if it's a fatal error
   });
 
   client.on("sessionExpired", () => {
-    console.error("WeChat session expired! Please restart the channel to re-login.");
-    isRunning = false;
+    console.error("WeChat session expired!");
+
+    pluginState = PluginState.SESSION_EXPIRED;
+    connectionState.loggedIn = false;
+    connectionState.connected = false;
+
+    sendNotification("auth_status", {
+      stage: "session_expired",
+      message: "Session expired, re-authentication required"
+    });
+
+    // Note: We don't automatically re-authenticate
+    // Host should decide whether to restart the channel
   });
 
   // Start long-poll loop
   client.start({
     loadSyncBuf,
     saveSyncBuf,
-  }).catch((err) => {
+  }).catch((err: Error) => {
     console.error(`WeChat client start error: ${err.message}`);
-    isRunning = false;
+    setErrorState(err);
   });
-
-  isRunning = true;
 }
 
 function stopClient(): void {
@@ -393,7 +544,15 @@ function stopClient(): void {
     client.stop();
     client = null;
   }
-  isRunning = false;
+
+  pluginState = PluginState.INITIALIZING;
+  connectionState = {
+    initialized: false,
+    connected: false,
+    loggedIn: false,
+    healthy: true,
+    error: null,
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -419,7 +578,7 @@ function handleGetManifest(id: number): void {
 async function handleStart(id: number, params: unknown): Promise<void> {
   try {
     const p = params as { runtime?: RuntimeConfig; config?: PluginConfig };
-    
+
     if (!p.runtime?.name || !p.runtime?.account_id) {
       sendError(id, -32602, "Invalid params: runtime.name and runtime.account_id required");
       return;
@@ -430,11 +589,27 @@ async function handleStart(id: number, params: unknown): Promise<void> {
       pluginConfig = p.config;
     }
 
-    await startClient();
-    
-    sendResponse(id, { started: true });
+    // Initialize state
+    pluginState = PluginState.INITIALIZING;
+    connectionState.initialized = true;
+    clearErrorState();
+
+    // Start authentication flow in background (non-blocking)
+    startAuthenticationFlow().catch((err) => {
+      console.error("Authentication flow error:", err);
+      setErrorState(err);
+    });
+
+    // Return immediately - don't wait for authentication
+    sendResponse(id, {
+      started: true,
+      status: "initializing",
+      message: "Plugin initialized, authentication in progress..."
+    });
+
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    setErrorState(message);
     sendError(id, -32000, `Start failed: ${message}`);
   }
 }
@@ -446,16 +621,17 @@ function handleStop(id: number): void {
 
 async function handleSend(id: number, params: unknown): Promise<void> {
   try {
-    if (!client || !isRunning) {
-      sendError(id, -32000, "Channel not running");
+    // Check if we're logged in
+    if (!connectionState.loggedIn || !client) {
+      sendError(id, -32000, "Not logged in");
       return;
     }
 
-    const p = params as { 
+    const p = params as {
       runtime?: RuntimeConfig;
-      message?: { 
-        target: string; 
-        text: string; 
+      message?: {
+        target: string;
+        text: string;
         stage?: string;
         media?: string[];
       };
@@ -484,9 +660,9 @@ async function handleSend(id: number, params: unknown): Promise<void> {
     }
 
     await client.sendText(target, text, contextToken);
-    
+
     const messageId = generateMessageId();
-    sendResponse(id, { 
+    sendResponse(id, {
       accepted: true,
       message_id: messageId,
     });
@@ -498,8 +674,8 @@ async function handleSend(id: number, params: unknown): Promise<void> {
 
 async function handleStartTyping(id: number, params: unknown): Promise<void> {
   try {
-    if (!client || !isRunning) {
-      sendError(id, -32000, "Channel not running");
+    if (!connectionState.loggedIn || !client) {
+      sendError(id, -32000, "Not logged in");
       return;
     }
 
@@ -511,11 +687,11 @@ async function handleStartTyping(id: number, params: unknown): Promise<void> {
 
     const contextToken = contextTokens.get(p.recipient);
     const typingTicket = await client.getTypingTicket(p.recipient, contextToken);
-    
+
     if (typingTicket) {
       await client.sendTyping(p.recipient, typingTicket, "typing");
     }
-    
+
     sendResponse(id, { accepted: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -525,8 +701,8 @@ async function handleStartTyping(id: number, params: unknown): Promise<void> {
 
 async function handleStopTyping(id: number, params: unknown): Promise<void> {
   try {
-    if (!client || !isRunning) {
-      sendError(id, -32000, "Channel not running");
+    if (!connectionState.loggedIn || !client) {
+      sendError(id, -32000, "Not logged in");
       return;
     }
 
@@ -538,11 +714,11 @@ async function handleStopTyping(id: number, params: unknown): Promise<void> {
 
     const contextToken = contextTokens.get(p.recipient);
     const typingTicket = await client.getTypingTicket(p.recipient, contextToken);
-    
+
     if (typingTicket) {
       await client.sendTyping(p.recipient, typingTicket, "cancel");
     }
-    
+
     sendResponse(id, { accepted: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -551,12 +727,62 @@ async function handleStopTyping(id: number, params: unknown): Promise<void> {
 }
 
 function handleHealth(id: number): void {
-  const healthy = isRunning && client !== null;
-  sendResponse(id, { 
-    healthy,
-    connected: healthy,
-    logged_in: healthy,
-  });
+  // Build base response
+  const result: Record<string, unknown> = {
+    healthy: connectionState.healthy && pluginState !== PluginState.ERROR,
+    connected: connectionState.connected,
+    logged_in: connectionState.loggedIn,
+    state: pluginState,
+  };
+
+  // Add auth info based on current state
+  switch (pluginState) {
+    case PluginState.AWAITING_QR:
+      result.auth_info = {
+        stage: "awaiting_qr",
+        qr_path: qrCodePath(),
+        message: "Waiting for QR code scan",
+      };
+      break;
+
+    case PluginState.QR_SCANNED:
+      result.auth_info = {
+        stage: "qr_scanned",
+        message: "QR code scanned, waiting for phone confirmation",
+      };
+      break;
+
+    case PluginState.CONNECTING:
+      result.auth_info = {
+        stage: "connecting",
+        message: "Connecting to WeChat servers...",
+      };
+      break;
+
+    case PluginState.SESSION_EXPIRED:
+      result.auth_info = {
+        stage: "session_expired",
+        message: "Session expired, re-authentication required",
+      };
+      break;
+
+    case PluginState.ERROR:
+      result.error = connectionState.error;
+      break;
+
+    case PluginState.LOGGED_IN:
+      // No extra info needed - logged_in: true is sufficient
+      break;
+
+    case PluginState.INITIALIZING:
+      result.auth_info = {
+        stage: "initializing",
+        message: "Plugin is initializing...",
+      };
+      break;
+  }
+
+  sendResponse(id, result);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -603,6 +829,7 @@ async function main(): Promise<void> {
   // Log startup info to stderr (stdout is for JSON-RPC)
   console.error("WeChat iLink External Channel Plugin for NullClaw");
   console.error("Protocol: External Channel Protocol v2");
+  console.error("Version: 0.2.0 (Async Authentication)");
   console.error("Waiting for JSON-RPC requests on stdin...\n");
 
   const rl = readline.createInterface({

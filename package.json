@@ -1,7 +1,7 @@
 {
   "name": "wechat-ilink-channel",
-  "version": "0.1.0",
-  "description": "WeChat iLink External Channel Plugin for NullClaw",
+  "version": "0.2.0",
+  "description": "WeChat iLink External Channel Plugin for NullClaw (Async Authentication)",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -15,7 +15,7 @@
     "postinstall": "cd node_modules/wechat-ilink-client && bunx tsdown"
   },
   "dependencies": {
-    "wechat-ilink-client": "git+https://github.com/photon-hq/wechat-ilink-client.git#b3e5944",
+    "wechat-ilink-client": "git+https://gh-proxy.org/https://github.com/photon-hq/wechat-ilink-client.git#b3e5944"
   },
   "optionalDependencies": {
     "qrcode-terminal": "^0.12.0"
