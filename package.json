@@ -12,6 +12,8 @@
     "dev": "tsdown --watch",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist",
+    "setup": "bun run scripts/setup.ts",
+    "status": "bun run scripts/status.ts",
     "postinstall": "cd node_modules/wechat-ilink-client && bunx tsdown"
   },
   "dependencies": {

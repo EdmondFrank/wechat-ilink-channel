@@ -1,0 +1,38 @@
+{
+  "channels": {
+    "external": {
+      "accounts": {
+        "wechat": {
+          "runtime_name": "wechat_ilink",
+          "transport": {
+            "command": "node",
+            "args": ["/absolute/path/to/wechat-ilink-channel/dist/index.mjs"],
+            "timeout_ms": 10000,
+            "env": {
+              "LOG_LEVEL": "info"
+            }
+          },
+          "config": {
+            "timeout_ms": 480000,
+            "bot_type": "3",
+            "max_refreshes": 3,
+            "base_url": "https://ilinkai.weixin.qq.com",
+            "cdn_base_url": "https://novac2c.cdn.weixin.qq.com/c2c",
+            "allow_from": ["*"],
+            "account_id": ""
+          }
+        }
+      }
+    }
+  },
+  "bindings": [
+    {
+      "agent_id": "assistant",
+      "match": {
+        "channel": "external",
+        "account_id": "wechat",
+        "peer": { "kind": "dm", "id": "*" }
+      }
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "channels": {
+    "external": {
+      "accounts": {
+        "wechat": {
+          "runtime_name": "wechat_ilink",
+          "transport": {
+            "command": "node",
+            "args": ["/absolute/path/to/wechat-ilink-channel/dist/index.mjs"],
+            "timeout_ms": 10000
+          },
+          "config": {
+            "allow_from": ["*"]
+          }
+        }
+      }
+    }
+  }
+}
